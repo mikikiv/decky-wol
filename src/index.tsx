@@ -293,8 +293,10 @@ function Content() {
   const [loading, setLoading] = useState(devicesCache === null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [awakeMap, setAwakeMap] = useState<Record<string, "awake" | "offline" | "unknown" | "checking">>({});
+  const [lastChecked, setLastChecked] = useState<number | null>(null);
 
   const refreshAwake = (list: Device[]) => {
+    setLastChecked(Date.now());
     list.forEach((d) => {
       const ip = (d.ip || "").trim();
       if (!ip || ip === "255.255.255.255" || ip.endsWith(".255")) {
@@ -444,6 +446,11 @@ function Content() {
       </PanelSection>
 
       <PanelSection title="Manage">
+        {lastChecked && (
+          <PanelSectionRow>
+            <Field label="Status checked" description={new Date(lastChecked).toLocaleTimeString()} />
+          </PanelSectionRow>
+        )}
         <PanelSectionRow>
           <ButtonItem layout="below" onClick={onAdd}>
             <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>

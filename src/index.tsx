@@ -44,6 +44,7 @@ const removeDevice = callable<[id: string], boolean>("remove_device");
 const wakeDevice = callable<[id: string], WakeResult>("wake_device");
 const discoverHosts = callable<[], DiscoveredHost[]>("discover_hosts");
 const discoverLanHosts = callable<[], DiscoveredHost[]>("discover_lan_hosts");
+const resolveHostname = callable<[ip: string], string>("resolve_hostname");
 
 function DeviceModal({
   closeModal,
@@ -167,7 +168,29 @@ function DiscoverModal({
     (async () => {
       try {
         const res = await load();
-        if (!cancelled) setHosts(Array.isArray(res) ? res : []);
+        const list = Array.isArray(res) ? res : [];
+        if (cancelled) return;
+        setHosts(list);
+
+        // Resolve reverse DNS names in background and update UI as they arrive.
+        const targets = list.filter((h) => h.ip && !h.steam_name && (!h.name || h.name.startsWith("LAN device (")));
+        void Promise.allSettled(
+          targets.map(async (h) => {
+            try {
+              const name = await resolveHostname(h.ip as string);
+              if (cancelled || !name) return;
+              setHosts((prev) =>
+                (prev || []).map((p) =>
+                  p.mac === h.mac && (!p.name || p.name.startsWith("LAN device ("))
+                    ? { ...p, name }
+                    : p
+                )
+              );
+            } catch {
+              // ignore per-host lookup failures
+            }
+          })
+        );
       } catch (e: any) {
         if (!cancelled) setError(e?.message ?? String(e));
       }

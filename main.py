@@ -409,6 +409,21 @@ class Plugin:
             decky.logger.error(f"LAN discovery failed: {e}")
             return []
 
+    async def resolve_hostname(self, ip: str) -> str:
+        """Best-effort reverse DNS lookup for a single IP (short timeout)."""
+        ip = (ip or "").strip()
+        if not ip:
+            return ""
+        old_timeout = socket.getdefaulttimeout()
+        try:
+            socket.setdefaulttimeout(0.4)
+            name = socket.gethostbyaddr(ip)[0]
+            return name or ""
+        except Exception:
+            return ""
+        finally:
+            socket.setdefaulttimeout(old_timeout)
+
     # Asyncio-compatible long-running code, executed in a task when the plugin is loaded
     async def _main(self):
         _ensure_settings_dir()

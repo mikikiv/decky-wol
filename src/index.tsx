@@ -32,6 +32,7 @@ type WakeResult = {
 type DiscoveredHost = {
   name: string;
   mac: string;
+  ip?: string;
   source?: string;
 };
 
@@ -41,6 +42,7 @@ const updateDevice = callable<[id: string, name: string, mac: string, ip: string
 const removeDevice = callable<[id: string], boolean>("remove_device");
 const wakeDevice = callable<[id: string], WakeResult>("wake_device");
 const discoverHosts = callable<[], DiscoveredHost[]>("discover_hosts");
+const discoverLanHosts = callable<[], DiscoveredHost[]>("discover_lan_hosts");
 
 function DeviceModal({
   closeModal,
@@ -158,7 +160,7 @@ function DiscoverModal({
   const onAdd = async (host: DiscoveredHost) => {
     setAdding(host.mac);
     try {
-      await addDevice(host.name || `Steam host (${host.mac})`, host.mac, "255.255.255.255", 9);
+      await addDevice(host.name || `LAN device (${host.mac})`, host.mac, host.ip || "255.255.255.255", 9);
       setAdded((prev) => new Set(prev).add(host.mac));
       toaster.toast({ title: "Wake on LAN", body: `Added ${host.name || host.mac}` });
       onSaved();
@@ -172,14 +174,14 @@ function DiscoverModal({
   return (
     <ModalRoot closeModal={closeModal} onCancel={closeModal} onEscKeypress={closeModal}>
       <div style={{ padding: "16px", display: "flex", flexDirection: "column", gap: "10px" }}>
-        <h2 style={{ margin: 0 }}>Discovered Hosts</h2>
-        {hosts.length === 0 && <div style={{ opacity: 0.75 }}>No MAC addresses found in Steam config files.</div>}
+        <h2 style={{ margin: 0 }}>Discovered Devices</h2>
+        {hosts.length === 0 && <div style={{ opacity: 0.75 }}>No devices found.</div>}
         {hosts.map((host) => {
           const already = existingMacs.has(host.mac) || added.has(host.mac);
           return (
             <div key={host.mac} style={{ display: "flex", flexDirection: "column", gap: "4px", padding: "8px 0", borderBottom: "1px solid rgba(255,255,255,0.1)" }}>
               <div style={{ fontWeight: 600 }}>{host.name || "Unknown host"}</div>
-              <div style={{ fontSize: "12px", opacity: 0.75 }}>{host.mac}</div>
+              <div style={{ fontSize: "12px", opacity: 0.75 }}>{host.mac}{host.ip ? ` • ${host.ip}` : ""}</div>
               <DialogButton onClick={() => onAdd(host)} disabled={already || adding === host.mac}>
                 {already ? "Already added" : adding === host.mac ? "Adding..." : "Add"}
               </DialogButton>
@@ -242,6 +244,16 @@ function Content() {
       showModal(<DiscoverModal hosts={Array.isArray(hosts) ? hosts : []} existingMacs={existingMacs} onSaved={refresh} />);
     } catch (e: any) {
       toaster.toast({ title: "Wake on LAN", body: `Discovery failed: ${e?.message ?? String(e)}` });
+    }
+  };
+
+  const onDiscoverLan = async () => {
+    try {
+      const hosts = await discoverLanHosts();
+      const existingMacs = new Set(devices.map((d) => d.mac.toLowerCase()));
+      showModal(<DiscoverModal hosts={Array.isArray(hosts) ? hosts : []} existingMacs={existingMacs} onSaved={refresh} />);
+    } catch (e: any) {
+      toaster.toast({ title: "Wake on LAN", body: `LAN discovery failed: ${e?.message ?? String(e)}` });
     }
   };
 
@@ -330,6 +342,11 @@ function Content() {
               <FaPlus />
               <span>Add computer</span>
             </div>
+          </ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={() => void onDiscoverLan()}>
+            Find devices on LAN
           </ButtonItem>
         </PanelSectionRow>
         <PanelSectionRow>

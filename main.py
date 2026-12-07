@@ -3,6 +3,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import uuid
 from typing import Any, Dict, List
 
@@ -201,6 +202,80 @@ def discover_steam_hosts() -> List[Dict[str, str]]:
     return out
 
 
+def _read_remoteclient_names() -> List[str]:
+    """Return hostnames from Steam remoteclients.vdf (Steam Remote Play peers)."""
+    names: List[str] = []
+    for home in [os.environ.get("HOME"), getattr(decky, "DECKY_USER_HOME", None), "/home/deck", os.path.expanduser("~")]:
+        if not home:
+            continue
+        p = os.path.join(home, ".steam", "steam", "config", "remoteclients.vdf")
+        if not os.path.isfile(p):
+            continue
+        try:
+            text = open(p, "r", encoding="utf-8", errors="ignore").read()
+            for m in re.finditer(r'"hostname"\s*"([^"]+)"', text, re.IGNORECASE):
+                name = m.group(1).strip()
+                if name and name not in names:
+                    names.append(name)
+        except Exception:
+            pass
+    return names
+
+
+def discover_lan_hosts() -> List[Dict[str, str]]:
+    """Discover LAN neighbors (IP+MAC) via ARP/neigh table; useful when PC is on."""
+    results: List[Dict[str, str]] = []
+    # Prefer `ip neigh show`
+    try:
+        proc = subprocess.run(["ip", "neigh", "show"], capture_output=True, text=True, timeout=3)
+        lines = proc.stdout.splitlines()
+    except Exception:
+        lines = []
+        # fallback to /proc/net/arp
+        try:
+            arp = open("/proc/net/arp", "r", encoding="utf-8", errors="ignore").read().splitlines()
+            for line in arp[1:]:
+                parts = line.split()
+                if len(parts) >= 4:
+                    ip, _hwtype, _flags, mac = parts[0], parts[1], parts[2], parts[3]
+                    if mac and mac != "00:00:00:00:00:00":
+                        lines.append(f"{ip} dev - lladdr {mac} REACHABLE")
+        except Exception:
+            pass
+
+    for line in lines:
+        # example: 192.168.68.1 dev wlp0s20f3 lladdr 5c:62:8b:41:65:78 REACHABLE
+        m = re.search(r"^(\S+)\s+.*\blladdr\s+([0-9a-fA-F:]{17})\b", line)
+        if not m:
+            continue
+        ip = m.group(1)
+        mac_raw = m.group(2)
+        try:
+            mac_norm = _normalize_mac(mac_raw)
+        except Exception:
+            continue
+        # skip multicast/broadcast-ish
+        if mac_norm.lower() == "ff:ff:ff:ff:ff:ff":
+            continue
+        name = ""
+        try:
+            name = socket.gethostbyaddr(ip)[0]
+        except Exception:
+            name = ""
+        results.append({"name": name or f"LAN device ({ip})", "mac": mac_norm, "ip": ip, "source": "arp"})
+
+    # de-dupe by mac
+    seen = set()
+    out: List[Dict[str, str]] = []
+    for item in results:
+        mac = item.get("mac", "")
+        if not mac or mac in seen:
+            continue
+        seen.add(mac)
+        out.append(item)
+    return out
+
+
 def _sanitize_device(name: str, mac: str, ip: str, port: Any) -> Dict[str, Any]:
     name = (name or "").strip()
     if not name:
@@ -294,6 +369,16 @@ class Plugin:
             return hosts
         except Exception as e:
             decky.logger.error(f"Host discovery failed: {e}")
+            return []
+
+    async def discover_lan_hosts(self) -> List[Dict[str, str]]:
+        """Discover LAN neighbors from ARP/neigh table (returns name/ip/mac)."""
+        try:
+            hosts = discover_lan_hosts()
+            decky.logger.info(f"Discovered {len(hosts)} LAN neighbor(s)")
+            return hosts
+        except Exception as e:
+            decky.logger.error(f"LAN discovery failed: {e}")
             return []
 
     # Asyncio-compatible long-running code, executed in a task when the plugin is loaded

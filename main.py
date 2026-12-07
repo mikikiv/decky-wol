@@ -5,6 +5,7 @@ import re
 import socket
 import subprocess
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List
 
 import decky
@@ -225,33 +226,47 @@ def _read_remoteclient_names() -> List[str]:
 def discover_lan_hosts() -> List[Dict[str, str]]:
     """Discover LAN neighbors (IP+MAC) via ARP/neigh table; useful when PC is on."""
     steam_names = [n.strip() for n in _read_remoteclient_names() if n and n.strip()]
-    steam_names_lower = {n.lower() for n in steam_names}
-    # Try to resolve Steam hostnames to IPs for matching
+
+    # Resolve known Steam hostnames only (bounded, small list) in parallel with a short timeout.
     steam_ip_to_name: Dict[str, str] = {}
-    for sn in steam_names:
-        for candidate in [sn, f"{sn}.local"]:
-            try:
-                ip = socket.gethostbyname(candidate)
-                if ip:
-                    steam_ip_to_name[ip] = sn
-                    break
-            except Exception:
-                continue
+
+    def _resolve_name(sn: str):
+        old_timeout = socket.getdefaulttimeout()
+        try:
+            socket.setdefaulttimeout(0.25)
+            for candidate in [sn, f"{sn}.local"]:
+                try:
+                    ip = socket.gethostbyname(candidate)
+                    if ip:
+                        return ip, sn
+                except Exception:
+                    continue
+        finally:
+            socket.setdefaulttimeout(old_timeout)
+        return None
+
+    if steam_names:
+        with ThreadPoolExecutor(max_workers=min(8, len(steam_names))) as ex:
+            for res in ex.map(_resolve_name, steam_names):
+                if res:
+                    ip, sn = res
+                    steam_ip_to_name.setdefault(ip, sn)
 
     results: List[Dict[str, str]] = []
-    # Prefer `ip neigh show`
+    # Prefer `ip neigh show` (local, fast)
     try:
-        proc = subprocess.run(["ip", "neigh", "show"], capture_output=True, text=True, timeout=3)
+        proc = subprocess.run(["ip", "neigh", "show"], capture_output=True, text=True, timeout=2)
         lines = proc.stdout.splitlines()
     except Exception:
         lines = []
         # fallback to /proc/net/arp
         try:
-            arp = open("/proc/net/arp", "r", encoding="utf-8", errors="ignore").read().splitlines()
+            with open("/proc/net/arp", "r", encoding="utf-8", errors="ignore") as f:
+                arp = f.read().splitlines()
             for line in arp[1:]:
                 parts = line.split()
                 if len(parts) >= 4:
-                    ip, _hwtype, _flags, mac = parts[0], parts[1], parts[2], parts[3]
+                    ip, mac = parts[0], parts[3]
                     if mac and mac != "00:00:00:00:00:00":
                         lines.append(f"{ip} dev - lladdr {mac} REACHABLE")
         except Exception:
@@ -268,26 +283,12 @@ def discover_lan_hosts() -> List[Dict[str, str]]:
             mac_norm = _normalize_mac(mac_raw)
         except Exception:
             continue
-        # skip multicast/broadcast-ish
         if mac_norm.lower() == "ff:ff:ff:ff:ff:ff":
             continue
-        name = ""
-        try:
-            name = socket.gethostbyaddr(ip)[0]
-        except Exception:
-            name = ""
 
+        # No reverse DNS per device (slow on many networks). Match by IP to known Steam hosts.
         steam_match = steam_ip_to_name.get(ip)
-        name_lower = (name or "").lower()
-        short_lower = name_lower.split(".")[0] if name_lower else ""
-        if not steam_match:
-            for sn in steam_names:
-                s = sn.lower()
-                if s and (s == name_lower or s == short_lower or s in name_lower or (short_lower and short_lower in s)):
-                    steam_match = sn
-                    break
-
-        display_name = steam_match or name or f"LAN device ({ip})"
+        display_name = steam_match or f"LAN device ({ip})"
         source = "steam+arp" if steam_match else "arp"
         results.append({"name": display_name, "mac": mac_norm, "ip": ip, "source": source, "steam_name": steam_match or ""})
 

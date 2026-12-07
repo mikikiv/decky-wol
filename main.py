@@ -223,11 +223,9 @@ def _read_remoteclient_names() -> List[str]:
     return names
 
 
-def discover_lan_hosts() -> List[Dict[str, str]]:
-    """Discover LAN neighbors (IP+MAC) via ARP/neigh table; useful when PC is on."""
+def _resolve_steam_ip_map() -> Dict[str, str]:
+    """Resolve Steam Remote Play hostnames to IPs (best-effort, bounded)."""
     steam_names = [n.strip() for n in _read_remoteclient_names() if n and n.strip()]
-
-    # Resolve known Steam hostnames only (bounded, small list) in parallel with a short timeout.
     steam_ip_to_name: Dict[str, str] = {}
 
     def _resolve_name(sn: str):
@@ -251,7 +249,11 @@ def discover_lan_hosts() -> List[Dict[str, str]]:
                 if res:
                     ip, sn = res
                     steam_ip_to_name.setdefault(ip, sn)
+    return steam_ip_to_name
 
+
+def discover_lan_hosts() -> List[Dict[str, str]]:
+    """Discover LAN neighbors (IP+MAC) via ARP/neigh table; fast, no DNS."""
     results: List[Dict[str, str]] = []
     # Prefer `ip neigh show` (local, fast)
     try:
@@ -285,12 +287,7 @@ def discover_lan_hosts() -> List[Dict[str, str]]:
             continue
         if mac_norm.lower() == "ff:ff:ff:ff:ff:ff":
             continue
-
-        # No reverse DNS per device (slow on many networks). Match by IP to known Steam hosts.
-        steam_match = steam_ip_to_name.get(ip)
-        display_name = steam_match or f"LAN device ({ip})"
-        source = "steam+arp" if steam_match else "arp"
-        results.append({"name": display_name, "mac": mac_norm, "ip": ip, "source": source, "steam_name": steam_match or ""})
+        results.append({"name": f"LAN device ({ip})", "mac": mac_norm, "ip": ip, "source": "arp", "steam_name": ""})
 
     # de-dupe by mac
     seen = set()
@@ -423,6 +420,15 @@ class Plugin:
             return ""
         finally:
             socket.setdefaulttimeout(old_timeout)
+
+    async def get_steam_matches(self) -> List[Dict[str, str]]:
+        """Resolve Steam Remote Play hostnames to IP->name matches."""
+        try:
+            mapping = _resolve_steam_ip_map()
+            return [{"ip": ip, "name": name} for ip, name in mapping.items()]
+        except Exception as e:
+            decky.logger.error(f"Steam match lookup failed: {e}")
+            return []
 
     # Asyncio-compatible long-running code, executed in a task when the plugin is loaded
     async def _main(self):

@@ -45,6 +45,7 @@ const wakeDevice = callable<[id: string], WakeResult>("wake_device");
 const discoverHosts = callable<[], DiscoveredHost[]>("discover_hosts");
 const discoverLanHosts = callable<[], DiscoveredHost[]>("discover_lan_hosts");
 const resolveHostname = callable<[ip: string], string>("resolve_hostname");
+const getSteamMatches = callable<[], { ip: string; name: string }[]>("get_steam_matches");
 
 function DeviceModal({
   closeModal,
@@ -172,6 +173,24 @@ function DiscoverModal({
         if (cancelled) return;
         setHosts(list);
 
+        // Match Steam Remote Play hosts in background (DNS for known Steam names only).
+        void (async () => {
+          try {
+            const matches = await getSteamMatches();
+            if (cancelled || !Array.isArray(matches) || matches.length === 0) return;
+            const byIp = new Map(matches.filter((m) => m && m.ip && m.name).map((m) => [m.ip, m.name]));
+            setHosts((prev) =>
+              (prev || []).map((p) => {
+                const sn = p.ip ? byIp.get(p.ip) : undefined;
+                if (!sn) return p;
+                return { ...p, name: sn, steam_name: sn, source: "steam+arp" };
+              })
+            );
+          } catch {
+            // ignore
+          }
+        })();
+
         // Resolve reverse DNS names in background and update UI as they arrive.
         const targets = list.filter((h) => h.ip && !h.steam_name && (!h.name || h.name.startsWith("LAN device (")));
         void Promise.allSettled(
@@ -181,7 +200,7 @@ function DiscoverModal({
               if (cancelled || !name) return;
               setHosts((prev) =>
                 (prev || []).map((p) =>
-                  p.mac === h.mac && (!p.name || p.name.startsWith("LAN device ("))
+                  p.mac === h.mac && !p.steam_name && (!p.name || p.name.startsWith("LAN device ("))
                     ? { ...p, name }
                     : p
                 )
@@ -291,17 +310,18 @@ function Content() {
       <DiscoverModal
         title="Steam Remote Play"
         load={async () => {
-          const [configHosts, lanHosts] = await Promise.all([discoverHosts(), discoverLanHosts()]);
+          const [configHosts, lanHosts, steamMatches] = await Promise.all([discoverHosts(), discoverLanHosts(), getSteamMatches()]);
+          const byIp = new Map((Array.isArray(steamMatches) ? steamMatches : []).filter((m: any) => m && m.ip && m.name).map((m: any) => [m.ip, m.name]));
           const merged: DiscoveredHost[] = [];
           const seen = new Set<string>();
           for (const h of (Array.isArray(lanHosts) ? lanHosts : [])) {
             if (!h?.mac) continue;
-            // Only show LAN devices that match a known Steam Remote Play host
-            if (!h.steam_name) continue;
+            const steamName = h.steam_name || (h.ip ? byIp.get(h.ip) : undefined);
+            if (!steamName) continue; // only show Steam Remote Play hosts
             const mac = h.mac.toLowerCase();
             if (seen.has(mac)) continue;
             seen.add(mac);
-            merged.push(h);
+            merged.push({ ...h, name: steamName, steam_name: steamName });
           }
           for (const h of (Array.isArray(configHosts) ? configHosts : [])) {
             if (!h?.mac) continue;

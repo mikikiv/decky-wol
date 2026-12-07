@@ -267,7 +267,28 @@ function Content() {
     showModal(
       <DiscoverModal
         title="Steam Remote Play"
-        load={discoverHosts}
+        load={async () => {
+          const [configHosts, lanHosts] = await Promise.all([discoverHosts(), discoverLanHosts()]);
+          const merged: DiscoveredHost[] = [];
+          const seen = new Set<string>();
+          for (const h of (Array.isArray(lanHosts) ? lanHosts : [])) {
+            if (!h?.mac) continue;
+            // Only show LAN devices that match a known Steam Remote Play host
+            if (!h.steam_name) continue;
+            const mac = h.mac.toLowerCase();
+            if (seen.has(mac)) continue;
+            seen.add(mac);
+            merged.push(h);
+          }
+          for (const h of (Array.isArray(configHosts) ? configHosts : [])) {
+            if (!h?.mac) continue;
+            const mac = h.mac.toLowerCase();
+            if (seen.has(mac)) continue;
+            seen.add(mac);
+            merged.push(h);
+          }
+          return merged;
+        }}
         existingMacs={existingMacs}
         onSaved={refresh}
       />

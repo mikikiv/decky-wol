@@ -226,6 +226,17 @@ def discover_lan_hosts() -> List[Dict[str, str]]:
     """Discover LAN neighbors (IP+MAC) via ARP/neigh table; useful when PC is on."""
     steam_names = [n.strip() for n in _read_remoteclient_names() if n and n.strip()]
     steam_names_lower = {n.lower() for n in steam_names}
+    # Try to resolve Steam hostnames to IPs for matching
+    steam_ip_to_name: Dict[str, str] = {}
+    for sn in steam_names:
+        for candidate in [sn, f"{sn}.local"]:
+            try:
+                ip = socket.gethostbyname(candidate)
+                if ip:
+                    steam_ip_to_name[ip] = sn
+                    break
+            except Exception:
+                continue
 
     results: List[Dict[str, str]] = []
     # Prefer `ip neigh show`
@@ -266,14 +277,15 @@ def discover_lan_hosts() -> List[Dict[str, str]]:
         except Exception:
             name = ""
 
-        steam_match = None
+        steam_match = steam_ip_to_name.get(ip)
         name_lower = (name or "").lower()
         short_lower = name_lower.split(".")[0] if name_lower else ""
-        for sn in steam_names:
-            s = sn.lower()
-            if s and (s == name_lower or s == short_lower or s in name_lower or (short_lower and short_lower in s)):
-                steam_match = sn
-                break
+        if not steam_match:
+            for sn in steam_names:
+                s = sn.lower()
+                if s and (s == name_lower or s == short_lower or s in name_lower or (short_lower and short_lower in s)):
+                    steam_match = sn
+                    break
 
         display_name = steam_match or name or f"LAN device ({ip})"
         source = "steam+arp" if steam_match else "arp"

@@ -1,0 +1,11 @@
+{
+  "name": "Wake on LAN",
+  "author": "mikey",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["network", "utility", "wake-on-lan", "wol"],
+    "description": "Wake your computers from your Steam Deck using Wake-on-LAN magic packets.",
+    "image": ""
+  }
+}

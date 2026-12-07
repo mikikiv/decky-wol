@@ -240,9 +240,6 @@ function Content() {
       const hosts = await discoverHosts();
       const existingMacs = new Set(devices.map((d) => d.mac.toLowerCase()));
       showModal(<DiscoverModal hosts={Array.isArray(hosts) ? hosts : []} existingMacs={existingMacs} onSaved={refresh} />);
-      if (!hosts || hosts.length === 0) {
-        toaster.toast({ title: "Wake on LAN", body: "No host MACs found in Steam config." });
-      }
     } catch (e: any) {
       toaster.toast({ title: "Wake on LAN", body: `Discovery failed: ${e?.message ?? String(e)}` });
     }

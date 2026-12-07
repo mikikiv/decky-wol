@@ -435,6 +435,22 @@ class Plugin:
             decky.logger.error(f"Steam match lookup failed: {e}")
             return []
 
+    async def is_awake(self, ip: str) -> Dict[str, Any]:
+        """Best-effort awake check via ping. Returns {ok, awake, reason}."""
+        ip = (ip or "").strip()
+        if not ip or ip == "255.255.255.255" or ip.endswith(".255"):
+            return {"ok": True, "awake": False, "reason": "unknown"}
+
+        def _ping():
+            try:
+                r = subprocess.run(["ping", "-c", "1", "-W", "1", ip], capture_output=True, text=True, timeout=2)
+                return r.returncode == 0
+            except Exception:
+                return False
+
+        awake = await asyncio.to_thread(_ping)
+        return {"ok": True, "awake": bool(awake), "reason": "ping"}
+
     # Asyncio-compatible long-running code, executed in a task when the plugin is loaded
     async def _main(self):
         _ensure_settings_dir()

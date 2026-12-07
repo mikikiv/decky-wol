@@ -46,6 +46,7 @@ const discoverHosts = callable<[], DiscoveredHost[]>("discover_hosts");
 const discoverLanHosts = callable<[], DiscoveredHost[]>("discover_lan_hosts");
 const resolveHostname = callable<[ip: string], string>("resolve_hostname");
 const getSteamMatches = callable<[], { ip: string; name: string }[]>("get_steam_matches");
+const isAwake = callable<[ip: string], { ok: boolean; awake: boolean; reason: string }>("is_awake");
 
 let lanCache: { at: number; hosts: DiscoveredHost[] } | null = null;
 const LAN_CACHE_MS = 30000;
@@ -291,6 +292,27 @@ function Content() {
   const [devices, setDevices] = useState<Device[]>(devicesCache ?? []);
   const [loading, setLoading] = useState(devicesCache === null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [awakeMap, setAwakeMap] = useState<Record<string, "awake" | "offline" | "unknown" | "checking">>({});
+
+  const refreshAwake = (list: Device[]) => {
+    list.forEach((d) => {
+      const ip = (d.ip || "").trim();
+      if (!ip || ip === "255.255.255.255" || ip.endsWith(".255")) {
+        setAwakeMap((prev) => ({ ...prev, [d.id]: "unknown" }));
+        return;
+      }
+      setAwakeMap((prev) => ({ ...prev, [d.id]: "checking" }));
+      void (async () => {
+        try {
+          const res = await isAwake(ip);
+          const status = res?.reason === "unknown" ? "unknown" : res?.awake ? "awake" : "offline";
+          setAwakeMap((prev) => ({ ...prev, [d.id]: status }));
+        } catch {
+          setAwakeMap((prev) => ({ ...prev, [d.id]: "unknown" }));
+        }
+      })();
+    });
+  };
 
   const refresh = async (showLoading = false) => {
     if (showLoading && devicesCache === null) setLoading(true);
@@ -299,6 +321,7 @@ function Content() {
       const next = Array.isArray(list) ? list : [];
       devicesCache = next;
       setDevices(next);
+      refreshAwake(next);
     } catch (e: any) {
       toaster.toast({ title: "Wake on LAN", body: `Failed to load devices: ${e?.message ?? String(e)}` });
     } finally {
@@ -392,7 +415,7 @@ function Content() {
                   layout="below"
                   onClick={() => onWake(device)}
                   disabled={busyId === device.id}
-                  description={`${device.mac} • ${device.ip}:${device.port}`}
+                  description={`${device.mac} • ${device.ip}:${device.port}${awakeMap[device.id] === "awake" ? " • Awake" : awakeMap[device.id] === "offline" ? " • No response" : awakeMap[device.id] === "checking" ? " • Checking..." : ""}`}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                     <FaPowerOff />

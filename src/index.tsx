@@ -34,6 +34,7 @@ type DiscoveredHost = {
   mac: string;
   ip?: string;
   source?: string;
+  steam_name?: string;
 };
 
 const getDevices = callable<[], Device[]>("get_devices");
@@ -145,17 +146,36 @@ function DeviceModal({
 
 function DiscoverModal({
   closeModal,
-  hosts,
+  load,
   existingMacs,
   onSaved,
+  title,
 }: {
   closeModal?: () => void;
-  hosts: DiscoveredHost[];
+  load: () => Promise<DiscoveredHost[]>;
   existingMacs: Set<string>;
   onSaved: () => void;
+  title?: string;
 }) {
+  const [hosts, setHosts] = useState<DiscoveredHost[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState<string | null>(null);
   const [added, setAdded] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await load();
+        if (!cancelled) setHosts(Array.isArray(res) ? res : []);
+      } catch (e: any) {
+        if (!cancelled) setError(e?.message ?? String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const onAdd = async (host: DiscoveredHost) => {
     setAdding(host.mac);
@@ -174,13 +194,18 @@ function DiscoverModal({
   return (
     <ModalRoot closeModal={closeModal} onCancel={closeModal} onEscKeypress={closeModal}>
       <div style={{ padding: "16px", display: "flex", flexDirection: "column", gap: "10px" }}>
-        <h2 style={{ margin: 0 }}>Discovered Devices</h2>
-        {hosts.length === 0 && <div style={{ opacity: 0.75 }}>No devices found.</div>}
-        {hosts.map((host) => {
-          const already = existingMacs.has(host.mac) || added.has(host.mac);
+        <h2 style={{ margin: 0 }}>{title || "Discovered Devices"}</h2>
+        {hosts === null && !error && <div style={{ opacity: 0.75 }}>Searching...</div>}
+        {error && <div style={{ color: "#ff6b6b" }}>{error}</div>}
+        {hosts !== null && hosts.length === 0 && <div style={{ opacity: 0.75 }}>No devices found.</div>}
+        {hosts?.map((host) => {
+          const already = existingMacs.has(host.mac.toLowerCase()) || added.has(host.mac);
           return (
             <div key={host.mac} style={{ display: "flex", flexDirection: "column", gap: "4px", padding: "8px 0", borderBottom: "1px solid rgba(255,255,255,0.1)" }}>
-              <div style={{ fontWeight: 600 }}>{host.name || "Unknown host"}</div>
+              <div style={{ fontWeight: 600 }}>
+                {host.name || "Unknown host"}
+                {host.steam_name ? <span style={{ marginLeft: "8px", fontSize: "11px", opacity: 0.8 }}>(Steam Remote Play)</span> : null}
+              </div>
               <div style={{ fontSize: "12px", opacity: 0.75 }}>{host.mac}{host.ip ? ` • ${host.ip}` : ""}</div>
               <DialogButton onClick={() => onAdd(host)} disabled={already || adding === host.mac}>
                 {already ? "Already added" : adding === host.mac ? "Adding..." : "Add"}
@@ -237,24 +262,28 @@ function Content() {
     showModal(<DeviceModal onSaved={refresh} />);
   };
 
-  const onDiscover = async () => {
-    try {
-      const hosts = await discoverHosts();
-      const existingMacs = new Set(devices.map((d) => d.mac.toLowerCase()));
-      showModal(<DiscoverModal hosts={Array.isArray(hosts) ? hosts : []} existingMacs={existingMacs} onSaved={refresh} />);
-    } catch (e: any) {
-      toaster.toast({ title: "Wake on LAN", body: `Discovery failed: ${e?.message ?? String(e)}` });
-    }
+  const onDiscover = () => {
+    const existingMacs = new Set(devices.map((d) => d.mac.toLowerCase()));
+    showModal(
+      <DiscoverModal
+        title="Steam Remote Play"
+        load={discoverHosts}
+        existingMacs={existingMacs}
+        onSaved={refresh}
+      />
+    );
   };
 
-  const onDiscoverLan = async () => {
-    try {
-      const hosts = await discoverLanHosts();
-      const existingMacs = new Set(devices.map((d) => d.mac.toLowerCase()));
-      showModal(<DiscoverModal hosts={Array.isArray(hosts) ? hosts : []} existingMacs={existingMacs} onSaved={refresh} />);
-    } catch (e: any) {
-      toaster.toast({ title: "Wake on LAN", body: `LAN discovery failed: ${e?.message ?? String(e)}` });
-    }
+  const onDiscoverLan = () => {
+    const existingMacs = new Set(devices.map((d) => d.mac.toLowerCase()));
+    showModal(
+      <DiscoverModal
+        title="LAN Devices"
+        load={discoverLanHosts}
+        existingMacs={existingMacs}
+        onSaved={refresh}
+      />
+    );
   };
 
   const onEdit = (device: Device) => {

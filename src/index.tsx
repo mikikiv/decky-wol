@@ -47,6 +47,9 @@ const discoverLanHosts = callable<[], DiscoveredHost[]>("discover_lan_hosts");
 const resolveHostname = callable<[ip: string], string>("resolve_hostname");
 const getSteamMatches = callable<[], { ip: string; name: string }[]>("get_steam_matches");
 
+let lanCache: { at: number; hosts: DiscoveredHost[] } | null = null;
+const LAN_CACHE_MS = 30000;
+
 function DeviceModal({
   closeModal,
   onSaved,
@@ -163,15 +166,27 @@ function DiscoverModal({
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState<string | null>(null);
   const [added, setAdded] = useState<Set<string>>(new Set());
+  const [scanKey, setScanKey] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+    const run = async () => {
+      setError(null);
       try {
-        const res = await load();
-        const list = Array.isArray(res) ? res : [];
+        let list: DiscoveredHost[];
+        const now = Date.now();
+        if (scanKey === 0 && lanCache && now - lanCache.at < LAN_CACHE_MS) {
+          list = lanCache.hosts;
+        } else {
+          setHosts(null);
+          const res = await load();
+          list = Array.isArray(res) ? res : [];
+          lanCache = { at: Date.now(), hosts: list };
+        }
         if (cancelled) return;
-        setHosts(list);
+        // Sort Steam-matched first (steam_name may already be set by loader in some modes)
+        const sorted = [...list].sort((a, b) => Number(!!b.steam_name) - Number(!!a.steam_name));
+        setHosts(sorted);
 
         // Match Steam Remote Play hosts in background (DNS for known Steam names only).
         void (async () => {
@@ -179,32 +194,37 @@ function DiscoverModal({
             const matches = await getSteamMatches();
             if (cancelled || !Array.isArray(matches) || matches.length === 0) return;
             const byIp = new Map(matches.filter((m) => m && m.ip && m.name).map((m) => [m.ip, m.name]));
-            setHosts((prev) =>
-              (prev || []).map((p) => {
+            setHosts((prev) => {
+              const next = (prev || []).map((p) => {
                 const sn = p.ip ? byIp.get(p.ip) : undefined;
                 if (!sn) return p;
                 return { ...p, name: sn, steam_name: sn, source: "steam+arp" };
-              })
-            );
+              });
+              next.sort((a, b) => Number(!!b.steam_name) - Number(!!a.steam_name));
+              lanCache = { at: Date.now(), hosts: next };
+              return next;
+            });
           } catch {
             // ignore
           }
         })();
 
         // Resolve reverse DNS names in background and update UI as they arrive.
-        const targets = list.filter((h) => h.ip && !h.steam_name && (!h.name || h.name.startsWith("LAN device (")));
+        const targets = sorted.filter((h) => h.ip && !h.steam_name && (!h.name || h.name.startsWith("LAN device (")));
         void Promise.allSettled(
           targets.map(async (h) => {
             try {
               const name = await resolveHostname(h.ip as string);
               if (cancelled || !name) return;
-              setHosts((prev) =>
-                (prev || []).map((p) =>
+              setHosts((prev) => {
+                const next = (prev || []).map((p) =>
                   p.mac === h.mac && !p.steam_name && (!p.name || p.name.startsWith("LAN device ("))
                     ? { ...p, name }
                     : p
-                )
-              );
+                );
+                lanCache = { at: Date.now(), hosts: next };
+                return next;
+              });
             } catch {
               // ignore per-host lookup failures
             }
@@ -213,11 +233,12 @@ function DiscoverModal({
       } catch (e: any) {
         if (!cancelled) setError(e?.message ?? String(e));
       }
-    })();
+    };
+    void run();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [scanKey]);
 
   const onAdd = async (host: DiscoveredHost) => {
     setAdding(host.mac);
@@ -255,7 +276,8 @@ function DiscoverModal({
             </div>
           );
         })}
-        <Focusable style={{ display: "flex", justifyContent: "flex-end", marginTop: "8px" }}>
+        <Focusable style={{ display: "flex", gap: "8px", justifyContent: "flex-end", marginTop: "8px" }}>
+          <DialogButton onClick={() => { lanCache = null; setHosts(null); setScanKey((k) => k + 1); }}>Rescan</DialogButton>
           <DialogButton onClick={closeModal}>Close</DialogButton>
         </Focusable>
       </div>
@@ -304,45 +326,11 @@ function Content() {
     showModal(<DeviceModal onSaved={refresh} />);
   };
 
-  const onDiscover = () => {
-    const existingMacs = new Set(devices.map((d) => d.mac.toLowerCase()));
-    showModal(
-      <DiscoverModal
-        title="Steam Remote Play"
-        load={async () => {
-          const [configHosts, lanHosts, steamMatches] = await Promise.all([discoverHosts(), discoverLanHosts(), getSteamMatches()]);
-          const byIp = new Map((Array.isArray(steamMatches) ? steamMatches : []).filter((m: any) => m && m.ip && m.name).map((m: any) => [m.ip, m.name]));
-          const merged: DiscoveredHost[] = [];
-          const seen = new Set<string>();
-          for (const h of (Array.isArray(lanHosts) ? lanHosts : [])) {
-            if (!h?.mac) continue;
-            const steamName = h.steam_name || (h.ip ? byIp.get(h.ip) : undefined);
-            if (!steamName) continue; // only show Steam Remote Play hosts
-            const mac = h.mac.toLowerCase();
-            if (seen.has(mac)) continue;
-            seen.add(mac);
-            merged.push({ ...h, name: steamName, steam_name: steamName });
-          }
-          for (const h of (Array.isArray(configHosts) ? configHosts : [])) {
-            if (!h?.mac) continue;
-            const mac = h.mac.toLowerCase();
-            if (seen.has(mac)) continue;
-            seen.add(mac);
-            merged.push(h);
-          }
-          return merged;
-        }}
-        existingMacs={existingMacs}
-        onSaved={refresh}
-      />
-    );
-  };
-
   const onDiscoverLan = () => {
     const existingMacs = new Set(devices.map((d) => d.mac.toLowerCase()));
     showModal(
       <DiscoverModal
-        title="LAN Devices"
+        title="Find Devices"
         load={discoverLanHosts}
         existingMacs={existingMacs}
         onSaved={refresh}
@@ -438,18 +426,8 @@ function Content() {
           </ButtonItem>
         </PanelSectionRow>
         <PanelSectionRow>
-          <ButtonItem layout="below" onClick={() => void onDiscoverLan()}>
-            Find devices on LAN
-          </ButtonItem>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem layout="below" onClick={() => void onDiscover()}>
-            Import from Steam Remote Play
-          </ButtonItem>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem layout="below" onClick={() => void refresh()}>
-            Refresh list
+          <ButtonItem layout="below" onClick={onDiscoverLan}>
+            Find devices
           </ButtonItem>
         </PanelSectionRow>
       </PanelSection>

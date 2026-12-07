@@ -1,3 +1,4 @@
+import asyncio
 import glob
 import json
 import os
@@ -411,20 +412,24 @@ class Plugin:
         ip = (ip or "").strip()
         if not ip:
             return ""
-        old_timeout = socket.getdefaulttimeout()
-        try:
-            socket.setdefaulttimeout(0.4)
-            name = socket.gethostbyaddr(ip)[0]
-            return name or ""
-        except Exception:
-            return ""
-        finally:
-            socket.setdefaulttimeout(old_timeout)
+
+        def _lookup():
+            old_timeout = socket.getdefaulttimeout()
+            try:
+                socket.setdefaulttimeout(0.4)
+                name = socket.gethostbyaddr(ip)[0]
+                return name or ""
+            except Exception:
+                return ""
+            finally:
+                socket.setdefaulttimeout(old_timeout)
+
+        return await asyncio.to_thread(_lookup)
 
     async def get_steam_matches(self) -> List[Dict[str, str]]:
         """Resolve Steam Remote Play hostnames to IP->name matches."""
         try:
-            mapping = _resolve_steam_ip_map()
+            mapping = await asyncio.to_thread(_resolve_steam_ip_map)
             return [{"ip": ip, "name": name} for ip, name in mapping.items()]
         except Exception as e:
             decky.logger.error(f"Steam match lookup failed: {e}")

@@ -50,6 +50,8 @@ const getSteamMatches = callable<[], { ip: string; name: string }[]>("get_steam_
 let lanCache: { at: number; hosts: DiscoveredHost[] } | null = null;
 const LAN_CACHE_MS = 30000;
 
+let devicesCache: Device[] | null = null;
+
 function DeviceModal({
   closeModal,
   onSaved,
@@ -286,15 +288,17 @@ function DiscoverModal({
 }
 
 function Content() {
-  const [devices, setDevices] = useState<Device[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [devices, setDevices] = useState<Device[]>(devicesCache ?? []);
+  const [loading, setLoading] = useState(devicesCache === null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const refresh = async () => {
-    setLoading(true);
+  const refresh = async (showLoading = false) => {
+    if (showLoading && devicesCache === null) setLoading(true);
     try {
       const list = await getDevices();
-      setDevices(Array.isArray(list) ? list : []);
+      const next = Array.isArray(list) ? list : [];
+      devicesCache = next;
+      setDevices(next);
     } catch (e: any) {
       toaster.toast({ title: "Wake on LAN", body: `Failed to load devices: ${e?.message ?? String(e)}` });
     } finally {
@@ -303,7 +307,7 @@ function Content() {
   };
 
   useEffect(() => {
-    void refresh();
+    void refresh(false);
   }, []);
 
   const onWake = async (device: Device) => {

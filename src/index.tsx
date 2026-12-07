@@ -27,6 +27,11 @@ type WakeResult = {
   ok: boolean;
   message?: string;
   error?: string;
+  confirmed?: boolean | null;
+  elapsed_s?: number;
+  attempts?: number;
+  error_count?: number;
+  targets?: number;
 };
 
 type DiscoveredHost = {
@@ -42,7 +47,6 @@ const addDevice = callable<[name: string, mac: string, ip: string, port: number]
 const updateDevice = callable<[id: string, name: string, mac: string, ip: string, port: number], Device>("update_device");
 const removeDevice = callable<[id: string], boolean>("remove_device");
 const wakeDevice = callable<[id: string], WakeResult>("wake_device");
-const discoverHosts = callable<[], DiscoveredHost[]>("discover_hosts");
 const discoverLanHosts = callable<[], DiscoveredHost[]>("discover_lan_hosts");
 const resolveHostname = callable<[ip: string], string>("resolve_hostname");
 const getSteamMatches = callable<[], { ip: string; name: string }[]>("get_steam_matches");
@@ -337,14 +341,30 @@ function Content() {
 
   const onWake = async (device: Device) => {
     setBusyId(device.id);
+    setAwakeMap((prev) => ({ ...prev, [device.id]: "checking" }));
+    setLastChecked(Date.now());
+    toaster.toast({ title: "Wake on LAN", body: `Waking ${device.name} — listening for it...` });
+
     try {
       const res = await wakeDevice(device.id);
-      if (res?.ok) {
-        toaster.toast({ title: "Wake on LAN", body: res.message ?? `Magic packet sent to ${device.name}` });
-      } else {
+      if (!res?.ok) {
+        setAwakeMap((prev) => ({ ...prev, [device.id]: "unknown" }));
         toaster.toast({ title: "Wake on LAN failed", body: res?.error ?? "Unknown error" });
+        return;
+      }
+
+      if (res.confirmed === true) {
+        setAwakeMap((prev) => ({ ...prev, [device.id]: "awake" }));
+        toaster.toast({ title: "Wake on LAN", body: res.message ?? `${device.name} is awake` });
+      } else if (res.confirmed === false) {
+        setAwakeMap((prev) => ({ ...prev, [device.id]: "offline" }));
+        toaster.toast({ title: "Wake on LAN", body: res.message ?? `Sent wake packets to ${device.name}; no response` });
+      } else {
+        setAwakeMap((prev) => ({ ...prev, [device.id]: "unknown" }));
+        toaster.toast({ title: "Wake on LAN", body: res.message ?? `Magic packet sent to ${device.name}` });
       }
     } catch (e: any) {
+      setAwakeMap((prev) => ({ ...prev, [device.id]: "unknown" }));
       toaster.toast({ title: "Wake on LAN failed", body: e?.message ?? String(e) });
     } finally {
       setBusyId(null);

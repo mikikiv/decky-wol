@@ -7,8 +7,11 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for t
 - Save a list of computers (name, MAC address, broadcast/IP, port)
 - Wake any saved computer with one tap from the Decky side menu
 - Edit or remove saved computers
-- Sends standard WOL magic packets over UDP (default: `255.255.255.255:9`)
-- No root required
+- Discover devices on your LAN (steam hostname matching, cached results)
+- Shows whether a saved computer is awake (best-effort ping) and when status was last checked
+- WOL delivery to multiple targets: global broadcast, configured broadcast, `/24` directed broadcast, unicast host IP, UDP ports `9` and `7`
+- Wake confirmation: retries every 3s for up to 30s and listens for the host announcing itself (gratuitous ARP/DHCP), falling back to a blind burst when raw sockets are unavailable
+- Apps like this do no background polling: status checks run only when you open the panel or press Wake
 
 ## Requirements
 

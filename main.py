@@ -5,9 +5,10 @@ import os
 import re
 import socket
 import subprocess
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import decky
 
@@ -15,6 +16,11 @@ SETTINGS_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "devices.json")
 DEFAULT_IP = "255.255.255.255"
 DEFAULT_PORT = 9
 MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}([:\-]?)[0-9A-Fa-f]{2}(\1[0-9A-Fa-f]{2}){4}$")
+
+# Wake confirmation settings (adapted from HostSleep's approach).
+WAKE_WINDOW_S = 30
+WAKE_RETRY_S = 3.0
+ETH_P_ALL = 0x0003
 
 
 def _ensure_settings_dir() -> None:
@@ -60,25 +66,157 @@ def _build_magic_packet(mac: str) -> bytes:
     return b"\xff" * 6 + mac_bytes * 16
 
 
-def _send_magic_packet(mac: str, ip: str = DEFAULT_IP, port: int = DEFAULT_PORT) -> None:
-    packet = _build_magic_packet(mac)
-    target_ip = (ip or DEFAULT_IP).strip() or DEFAULT_IP
-    target_port = int(port) if port else DEFAULT_PORT
+def _udp_targets(ip: str, port: Any) -> List[Tuple[str, int]]:
+    """Build a broad target list for WOL delivery.
 
-    # UDP broadcast packet (works for most LAN WOL setups).
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    Different routers forward different broadcast forms, and WOL NICs listen on
+    multiple ports, so send to all common forms instead of just one.
+    """
+    configured = (ip or DEFAULT_IP).strip() or DEFAULT_IP
+    port_clean = _sanitize_port(port or DEFAULT_PORT)
+
+    broadcasts = {DEFAULT_IP}
+    if configured:
+        broadcasts.add(configured)
+        if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", configured):
+            broadcasts.add(configured.rsplit(".", 1)[0] + ".255")
+
+    ports = {port_clean, 7}
+    targets: List[Tuple[str, int]] = []
+    seen = set()
+    for bcast in broadcasts:
+        for p in sorted(ports):
+            key = (bcast, p)
+            if key not in seen:
+                seen.add(key)
+                targets.append(key)
+
+    # Unicast helps on non-isolating networks; skip broadcast addresses.
+    if configured != DEFAULT_IP and not configured.endswith(".255"):
+        key = (configured, port_clean)
+        if key not in seen:
+            targets.append(key)
+    return targets
+
+
+def _send_udp(packet: bytes, targets: List[Tuple[str, int]]) -> List[str]:
+    """Send one UDP datagram to each target; return per-target errors."""
+    errors: List[str] = []
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        sock.sendto(packet, (target_ip, target_port))
-
-    # Also try a directed UDP packet when a specific IP was provided.
-    # Some networks/routes behave better with one or the other.
-    if target_ip != DEFAULT_IP:
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.sendto(packet, (target_ip, target_port))
-        except Exception:
-            # Broadcast already sent; ignore secondary failure.
-            pass
+            for target in targets:
+                try:
+                    sock.sendto(packet, target)
+                except OSError as e:
+                    errors.append(f"{target[0]}:{target[1]}: {e}")
+        finally:
+            sock.close()
+    except OSError as e:
+        errors.append(f"socket: {e}")
+    return errors
+
+
+def _open_host_listener():
+    """Raw socket to hear the host announce itself after wake, or None."""
+    try:
+        sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+        sock.setblocking(False)
+        return sock
+    except (AttributeError, OSError):
+        return None
+
+
+async def _heard_host(sock, mac_bytes: bytes, deadline: float) -> bool:
+    """True if a broadcast frame from the target MAC arrives before deadline."""
+    drained = 0
+    while time.monotonic() < deadline:
+        try:
+            frame = sock.recv(2048)
+        except (BlockingIOError, InterruptedError):
+            await asyncio.sleep(0.05)
+            continue
+        except OSError:
+            return False
+        # Ethernet header: destination[0:6], source[6:12], ethertype[12:14].
+        if len(frame) >= 12 and frame[6:12] == mac_bytes and frame[0] & 1:
+            return True
+        drained += 1
+        if drained % 50 == 0:
+            await asyncio.sleep(0)  # don't starve the event loop on busy LANs
+    return False
+
+
+async def _wake_blind(packet: bytes, targets: List[Tuple[str, int]]) -> Dict[str, Any]:
+    """Fallback when no raw listener is available: send a short burst."""
+    errors: List[str] = []
+    for i in range(8):
+        errors.extend(await asyncio.to_thread(_send_udp, packet, targets))
+        if i < 7:
+            await asyncio.sleep(0.7)
+    if errors and len(errors) >= 8 * len(targets):
+        return {"ok": False, "error": "network unreachable during wake burst"}
+    return {"ok": True, "confirmed": None, "attempts": 8, "error_count": len(errors)}
+
+
+async def _wake_with_confirmation(mac: str, ip: str, port: Any) -> Dict[str, Any]:
+    """Send WOL packets until the host is heard announcing itself."""
+    try:
+        mac_bytes = _mac_to_bytes(mac)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+    packet = _build_magic_packet(mac)
+    targets = _udp_targets(ip, port)
+    listener = _open_host_listener()
+    if listener is None:
+        return await _wake_blind(packet, targets)
+
+    started = time.monotonic()
+    deadline = started + WAKE_WINDOW_S
+    attempts = 0
+    error_count = 0
+    confirmed = False
+    try:
+        while not confirmed and time.monotonic() < deadline:
+            attempts += 1
+            errors = await asyncio.to_thread(_send_udp, packet, targets)
+            error_count += len(errors)
+            if errors:
+                decky.logger.debug(f"WOL send errors: {errors}")
+            confirmed = await _heard_host(
+                listener, mac_bytes,
+                min(time.monotonic() + WAKE_RETRY_S, deadline),
+            )
+    finally:
+        listener.close()
+
+    elapsed = round(time.monotonic() - started, 1)
+    if confirmed:
+        return {
+            "ok": True,
+            "confirmed": True,
+            "elapsed_s": elapsed,
+            "attempts": attempts,
+            "error_count": error_count,
+            "targets": len(targets),
+        }
+    if error_count >= attempts * len(targets):
+        return {
+            "ok": False,
+            "error": "network unreachable for the whole wake window",
+            "elapsed_s": elapsed,
+            "attempts": attempts,
+        }
+    return {
+        "ok": True,
+        "confirmed": False,
+        "elapsed_s": elapsed,
+        "attempts": attempts,
+        "error_count": error_count,
+        "targets": len(targets),
+    }
 
 
 def _sanitize_port(port: Any) -> int:
@@ -356,33 +494,48 @@ class Plugin:
         return True
 
     async def wake_device(self, device_id: str) -> Dict[str, Any]:
-        """Send a Wake-on-LAN magic packet to a saved device."""
+        """Send WOL packets to a saved device and try to confirm it woke."""
         devices = _load_devices()
         device = next((d for d in devices if d.get("id") == device_id), None)
         if not device:
             return {"ok": False, "error": "Device not found"}
 
         try:
-            _send_magic_packet(
+            result = await _wake_with_confirmation(
                 device["mac"],
                 device.get("ip", DEFAULT_IP),
                 device.get("port", DEFAULT_PORT),
             )
-            decky.logger.info(f"Sent WOL packet to {device['name']} ({device['mac']})")
-            return {"ok": True, "message": f"Magic packet sent to {device['name']}"}
+            if result.get("ok"):
+                if result.get("confirmed") is True:
+                    result["message"] = f"{device['name']} is awake (confirmed in {result.get('elapsed_s')}s)"
+                    decky.logger.info(f"WOL confirmed for {device['name']} ({device['mac']})")
+                elif result.get("confirmed") is False:
+                    result["message"] = f"Wake packets sent to {device['name']}; no response after {result.get('elapsed_s')}s"
+                    decky.logger.info(f"WOL sent but unconfirmed for {device['name']} ({device['mac']})")
+                else:
+                    result["message"] = f"Magic packet sent to {device['name']}"
+                    decky.logger.info(f"WOL burst sent to {device['name']} ({device['mac']})")
+            return result
         except Exception as e:
             decky.logger.error(f"Failed to send WOL packet: {e}")
             return {"ok": False, "error": str(e)}
 
     async def wake_mac(self, mac: str, ip: str = DEFAULT_IP, port: int = DEFAULT_PORT) -> Dict[str, Any]:
-        """Send a Wake-on-LAN magic packet to an arbitrary MAC address."""
+        """Send WOL packets to an arbitrary MAC address and try to confirm."""
         try:
             mac_norm = _normalize_mac(mac)
             port_clean = _sanitize_port(port or DEFAULT_PORT)
             ip_clean = (ip or DEFAULT_IP).strip() or DEFAULT_IP
-            _send_magic_packet(mac_norm, ip_clean, port_clean)
-            decky.logger.info(f"Sent WOL packet to {mac_norm}")
-            return {"ok": True, "message": f"Magic packet sent to {mac_norm}"}
+            result = await _wake_with_confirmation(mac_norm, ip_clean, port_clean)
+            if result.get("ok"):
+                if result.get("confirmed") is True:
+                    result["message"] = f"{mac_norm} is awake (confirmed in {result.get('elapsed_s')}s)"
+                elif result.get("confirmed") is False:
+                    result["message"] = f"Wake packets sent to {mac_norm}; no response after {result.get('elapsed_s')}s"
+                else:
+                    result["message"] = f"Magic packet sent to {mac_norm}"
+            return result
         except Exception as e:
             decky.logger.error(f"Failed to send WOL packet: {e}")
             return {"ok": False, "error": str(e)}
